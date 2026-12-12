@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# gh-media — bash port of OpenTubeX/media bin/gh-media (zsh original)
+# Differences from upstream: runs under bash/Git-Bash on Windows, adds clip.exe
+# clipboard support, converts local paths for native binaries (gh/ffmpeg).
+set -o pipefail
+
+usage() { printf 'Usage: gh-media FILE.{webp,mp4,mov,webm} [ALT_TEXT]\n' >&2; }
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || { printf 'gh-media: required command not found: %s\n' "$1" >&2; exit 1; }
+}
+
+copy_to_clipboard() {
+  if command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy
+  elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard
+  elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy
+  elif command -v clip.exe >/dev/null 2>&1; then printf '%s' "$1" | clip.exe
+  else return 1; fi
+}
+
+# Convert a POSIX path to a Windows path when a native binary needs it.
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+release_asset_count() {
+  local tag="$1" release_id page_counts page_count total=0
+  release_id="$(gh api "repos/$repo/releases/tags/$tag" --jq .id 2>/dev/null)" || return 1
+  page_counts="$(gh api "repos/$repo/releases/$release_id/assets?per_page=100" --paginate --jq 'length')" || return 2
+  while IFS= read -r page_count; do
+    [[ "$page_count" =~ ^[0-9]+$ ]] || { printf 'gh-media: could not count assets in release %s\n' "$tag" >&2; return 2; }
+    total=$((total + page_count))
+  done <<< "$page_counts"
+  printf '%s\n' "$total"
+}
+
+select_release_tag() {
+  local required_slots="$1"
+  local release_number=1 candidate="$base_release_tag" asset_count lookup_status
+  while :; do
+    if asset_count="$(release_asset_count "$candidate")"; then
+      if (( asset_count + required_slots <= max_release_assets )); then
+        printf '%s\n' "$candidate"; return 0
+      fi
+      release_number=$((release_number + 1))
+      candidate="${base_release_tag}-${release_number}"
+      continue
+    else
+      lookup_status=$?
+    fi
+    if (( lookup_status == 2 )); then return 1; fi
+    if (( release_number == 1 )); then
+      printf 'gh-media: release not found: %s\n' "$base_release_tag" >&2
+      return 1
+    fi
+    printf 'Release %s does not exist. Creating it...\n' "$candidate"
+    if gh release create "$candidate" --repo "$repo" --title "$candidate" \
+        --notes "Continues $base_release_tag because the earlier releases do not have enough asset slots." \
+        --latest=false; then
+      continue
+    fi
+    if release_asset_count "$candidate" >/dev/null; then continue; fi
+    return 1
+  done
+}
+
+asset_url() { printf 'https://github.com/%s/releases/download/%s/%s\n' "$repo" "$release_tag" "$1"; }
+
+print_delete_command() {
+  printf 'gh release delete-asset %q %q --repo %q --yes\n' "$release_tag" "$1" "$repo"
+}
+
+if (( $# < 1 || $# > 2 )); then usage; exit 2; fi
+
+require_command gh
+require_command file
+require_command sed
+
+source_path="$(realpath "$1")"
+alt_text="${2:-$(basename "${source_path%.*}")}"
+
+if [[ ! -f "$source_path" ]]; then
+  printf 'gh-media: file not found: %s\n' "$1" >&2; exit 1
+fi
+
+mime_type="$(file -b --mime-type "$source_path")"
+case "$mime_type" in
+  image/webp)      media_kind=image; source_extension=webp  ;;
+  video/mp4)       media_kind=video; source_extension=mp4   ;;
+  video/quicktime) media_kind=video; source_extension=mov   ;;
+  video/webm)      media_kind=video; source_extension=webm  ;;
+  *) printf 'gh-media: expected a WebP, MP4, MOV, or WebM file, got %s\n' "$mime_type" >&2; exit 1 ;;
+esac
+
+repo="${GH_MEDIA_REPO:-}"
+if [[ -z "$repo" ]]; then
+  owner="$(gh api user --jq .login)" || { printf 'gh-media: cannot resolve GitHub user; run gh auth login\n' >&2; exit 1; }
+  repo="$owner/media"
+fi
+base_release_tag="${GH_MEDIA_RELEASE:-attachments}"
+max_release_assets=1000
+
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum="$(sha256sum "$source_path")"
+elif command -v shasum >/dev/null 2>&1; then
+  checksum="$(shasum -a 256 "$source_path")"
+else
+  printf 'gh-media: required command not found: sha256sum or shasum\n' >&2; exit 1
+fi
+checksum="${checksum%% *}"
+short_checksum="${checksum:0:10}"
+
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+slug="$(basename "${source_path%.*}" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+[[ -n "$slug" ]] || slug="media"
+
+temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gh-media.XXXXXXXX")"
+trap 'rm -rf -- "$temp_dir"' EXIT
+
+asset_names=()
+upload_paths=()
+
+if [[ "$media_kind" == "image" ]]; then
+  media_asset_name="${timestamp}-${slug}-${short_checksum}.webp"
+  media_upload_path="$temp_dir/$media_asset_name"
+  cp "$source_path" "$media_upload_path"
+  asset_names+=("$media_asset_name")
+  upload_paths+=("$media_upload_path")
+else
+  require_command ffmpeg
+  media_asset_name="${timestamp}-${slug}-${short_checksum}.${source_extension}"
+  preview_asset_name="${timestamp}-${slug}-${short_checksum}-preview.webp"
+  media_upload_path="$temp_dir/$media_asset_name"
+  preview_upload_path="$temp_dir/$preview_asset_name"
+  cp "$source_path" "$media_upload_path"
+
+  printf 'Creating a full-length animated WebP preview...\n'
+  ffmpeg -hide_banner -loglevel error \
+    -i "$(native_path "$source_path")" \
+    -map 0:v:0 \
+    -vf "fps=10,scale=w='min(800,iw)':h=-2:flags=lanczos" \
+    -an -loop 0 -c:v libwebp_anim -quality 65 -compression_level 4 \
+    "$(native_path "$preview_upload_path")"
+
+  asset_names+=("$media_asset_name" "$preview_asset_name")
+  upload_paths+=("$media_upload_path" "$preview_upload_path")
+fi
+
+release_tag="$(select_release_tag "${#asset_names[@]}")" || exit 1
+safe_alt="${alt_text//]/)}"
+
+if [[ "$media_kind" == "image" ]]; then
+  markdown="![$safe_alt]($(asset_url "$media_asset_name"))"
+else
+  media_url="$(asset_url "$media_asset_name")"
+  preview_url="$(asset_url "$preview_asset_name")"
+  markdown="[![$safe_alt]($preview_url)]($media_url)
+
+[Download the full video]($media_url)"
+fi
+
+gh release upload "$release_tag" "${upload_paths[@]}" --repo "$repo" --clobber
+
+printf 'Uploaded:\n'
+for asset_name in "${asset_names[@]}"; do printf '  %s\n' "$asset_name"; done
+
+if copy_to_clipboard "$markdown"; then
+  printf 'Copied Markdown to the clipboard:\n'
+else
+  printf 'gh-media: no supported clipboard command found\n' >&2
+fi
+printf '%s\n' "$markdown"
+
+printf '\n'
+if (( ${#asset_names[@]} == 1 )); then
+  printf 'Delete the uploaded asset with:\n'
+else
+  printf 'Delete the uploaded assets with:\n'
+fi
+for asset_name in "${asset_names[@]}"; do print_delete_command "$asset_name"; done
